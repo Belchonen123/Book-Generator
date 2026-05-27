@@ -19,6 +19,8 @@ export const maxDuration = 300;
 
 const COVER_WIDTH = 1024;
 const COVER_HEIGHT = 1792;
+const NANO_BANANA_PRO_MODEL = "gemini-3-pro-image-preview";
+const GEMINI_GENERATE_CONTENT_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${NANO_BANANA_PRO_MODEL}:generateContent`;
 
 function escapeSvg(text: string): string {
   return text
@@ -68,7 +70,71 @@ type CoverTheme =
 type CoverBuildResult = {
   buffer: Buffer;
   prompt: string;
+  contentType: string;
+  fileExtension: "png" | "jpg" | "svg";
+  model: string;
+  fallbackReason?: string;
 };
+
+type CoverGenerationParams = {
+  bookId: string;
+  title: string;
+  subtitle: string;
+  authorDisplayName: string;
+  genre: string;
+  premise: string;
+  tone: string;
+  visualDirection: string;
+};
+
+type GeminiInlineData = {
+  mimeType?: string;
+  data?: string;
+};
+
+type GeminiPart = {
+  text?: string;
+  inlineData?: GeminiInlineData;
+  inline_data?: GeminiInlineData;
+};
+
+type GeminiGenerateContentResponse = {
+  candidates?: Array<{
+    content?: {
+      parts?: GeminiPart[];
+    };
+  }>;
+  error?: {
+    message?: string;
+  };
+};
+
+function getGeminiApiKey(): string {
+  return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
+}
+
+function fileExtensionFromMimeType(mimeType: string): "png" | "jpg" {
+  return mimeType.toLowerCase().includes("jpeg") || mimeType.toLowerCase().includes("jpg")
+    ? "jpg"
+    : "png";
+}
+
+function extractGeminiImage(
+  payload: GeminiGenerateContentResponse,
+): { buffer: Buffer; mimeType: string } | null {
+  for (const candidate of payload.candidates ?? []) {
+    for (const part of candidate.content?.parts ?? []) {
+      const inlineData = part.inlineData ?? part.inline_data;
+      if (inlineData?.data) {
+        return {
+          buffer: Buffer.from(inlineData.data, "base64"),
+          mimeType: inlineData.mimeType || "image/png",
+        };
+      }
+    }
+  }
+  return null;
+}
 
 type CoverPalette = {
   name: string;
@@ -496,16 +562,94 @@ function renderGenreScene(
     </g>`;
 }
 
-function buildDynamicFlatCoverSvg(params: {
-  bookId: string;
-  title: string;
-  subtitle: string;
-  authorDisplayName: string;
-  genre: string;
-  premise: string;
-  tone: string;
-  visualDirection: string;
-}): CoverBuildResult {
+function buildNanoBananaProPrompt(params: CoverGenerationParams): string {
+  return [
+    "Create a premium, best-seller-quality front book cover image.",
+    "",
+    "Hard requirements:",
+    "- Output a flat 2D front cover only, portrait 9:16, upload-ready for Amazon KDP.",
+    "- Do not create a 3D book mockup, paperback product shot, spine, back cover, barcode, shelf scene, tilted cover, shadowed object, or perspective render.",
+    "- Include the exact title, subtitle when provided, and author name on the cover as clean, legible cover typography.",
+    "- Do not add any extra words, fake publisher marks, watermarks, logos, price tags, blur, placeholder text, or unreadable pseudo-text.",
+    "- Make it genre-appropriate and commercially strong: bold focal image, cinematic lighting, clear hierarchy, professional typography, high contrast, polished publishing design.",
+    "- Keep the title fully inside the image with generous margins. No cropped text.",
+    "",
+    "Book metadata:",
+    `Title: ${params.title}`,
+    params.subtitle ? `Subtitle: ${params.subtitle}` : "Subtitle: none",
+    params.authorDisplayName ? `Author: ${params.authorDisplayName}` : "Author: none",
+    `Genre: ${params.genre}`,
+    params.tone ? `Tone: ${params.tone}` : "Tone: commercial, polished, dramatic",
+    params.premise ? `Premise: ${params.premise}` : null,
+    params.visualDirection ? `User visual direction: ${params.visualDirection}` : null,
+    "",
+    "Design target:",
+    "The result should look like a finished bookstore cover, not clip art and not an app placeholder.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+async function generateNanoBananaProCover(
+  params: CoverGenerationParams,
+): Promise<CoverBuildResult | null> {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    return null;
+  }
+
+  const prompt = buildNanoBananaProPrompt(params);
+  const response = await fetch(GEMINI_GENERATE_CONTENT_ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [{ text: prompt }],
+        },
+      ],
+      generationConfig: {
+        responseModalities: ["TEXT", "IMAGE"],
+        responseFormat: {
+          image: {
+            aspectRatio: "9:16",
+            imageSize: "2K",
+          },
+        },
+      },
+    }),
+  });
+
+  const payload = (await response
+    .json()
+    .catch(() => ({}))) as GeminiGenerateContentResponse;
+
+  if (!response.ok) {
+    throw new Error(
+      `Nano Banana Pro cover generation failed (${response.status}): ${
+        payload.error?.message || response.statusText
+      }`,
+    );
+  }
+
+  const image = extractGeminiImage(payload);
+  if (!image) {
+    throw new Error("Nano Banana Pro did not return image data.");
+  }
+
+  return {
+    buffer: image.buffer,
+    prompt,
+    contentType: image.mimeType,
+    fileExtension: fileExtensionFromMimeType(image.mimeType),
+    model: NANO_BANANA_PRO_MODEL,
+  };
+}
+
+function buildDynamicFlatCoverSvg(params: CoverGenerationParams): CoverBuildResult {
   const seedSource = [
     params.bookId,
     params.title,
@@ -604,6 +748,42 @@ function buildDynamicFlatCoverSvg(params: {
   return {
     buffer: Buffer.from(svg, "utf8"),
     prompt,
+    contentType: "image/svg+xml",
+    fileExtension: "svg",
+    model: "flat-svg-cover",
+  };
+}
+
+async function generateCoverImage(params: CoverGenerationParams): Promise<CoverBuildResult> {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    const fallbackCover = buildDynamicFlatCoverSvg(params);
+    return {
+      ...fallbackCover,
+      fallbackReason: "GEMINI_API_KEY or GOOGLE_API_KEY is not configured.",
+    };
+  }
+
+  try {
+    const nanoBananaCover = await generateNanoBananaProCover(params);
+    if (nanoBananaCover) {
+      return nanoBananaCover;
+    }
+  } catch (error) {
+    logServerError("generate-cover.nano-banana-pro", error, {
+      details: { bookId: params.bookId },
+    });
+    const fallbackCover = buildDynamicFlatCoverSvg(params);
+    return {
+      ...fallbackCover,
+      fallbackReason: "Nano Banana Pro failed; generated local SVG fallback.",
+    };
+  }
+
+  const fallbackCover = buildDynamicFlatCoverSvg(params);
+  return {
+    ...fallbackCover,
+    fallbackReason: "Nano Banana Pro was unavailable; generated local SVG fallback.",
   };
 }
 
@@ -706,7 +886,7 @@ export async function POST(request: Request) {
       }
     }
 
-    const generatedCover = buildDynamicFlatCoverSvg({
+    const generatedCover = await generateCoverImage({
       bookId,
       title,
       subtitle,
@@ -717,12 +897,12 @@ export async function POST(request: Request) {
       visualDirection,
     });
     const coverBuffer = generatedCover.buffer;
-    const storagePath = `${user.id}/${bookId}/cover.svg`;
+    const storagePath = `${user.id}/${bookId}/cover.${generatedCover.fileExtension}`;
 
     const { error: uploadError } = await supabase.storage
       .from("covers")
       .upload(storagePath, coverBuffer, {
-        contentType: "image/svg+xml",
+        contentType: generatedCover.contentType,
         upsert: true,
       });
 
@@ -739,7 +919,9 @@ export async function POST(request: Request) {
       data: { publicUrl },
     } = supabase.storage.from("covers").getPublicUrl(storagePath);
 
-    const storedPrompt = generatedCover.prompt;
+    const storedPrompt = generatedCover.fallbackReason
+      ? `${generatedCover.prompt}\nFallback reason: ${generatedCover.fallbackReason}`
+      : generatedCover.prompt;
 
     const { error: updateError } = await supabase
       .from("books")
@@ -763,7 +945,7 @@ export async function POST(request: Request) {
       user_id: user.id,
       route: "/api/ai/generate-cover",
       tokens_used: 0,
-      model: "flat-svg-cover",
+      model: generatedCover.model,
     });
 
     await trackEvent(user, "cover_generated", bookId);

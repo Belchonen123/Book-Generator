@@ -23,7 +23,7 @@ export function LandingHero() {
         <p className="reveal-scroll mx-auto mt-6 max-w-2xl text-lg leading-relaxed text-editorial-muted sm:text-xl">
           Turn a rough idea into a structured outline, full-length chapters, a
           professional cover, and a print-ready{" "}
-          <span className="text-editorial-cream">.docx</span>—then walk into
+          <span>.docx</span>—then walk into
           Kindle Direct Publishing with confidence. One calm workflow from pitch
           to publish.
         </p>

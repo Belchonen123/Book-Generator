@@ -427,6 +427,7 @@ export function IdeaChat({
   const [skipOpen, setSkipOpen] = useState(false);
   const [skipText, setSkipText] = useState("");
   const [outlineBusy, setOutlineBusy] = useState(false);
+  const [outlineBusyMessage, setOutlineBusyMessage] = useState("");
   const [bookType, setBookType] = useState<BookTypeDb>(initialBookType);
   const [bookTypePending, startBookTypeTransition] = useTransition();
   const [speechSupported, setSpeechSupported] = useState(false);
@@ -633,6 +634,9 @@ export function IdeaChat({
   const goToOutline = useCallback(
     async (opts?: { rawIdea?: string; refinedIdeaOverride?: RefinedIdeaBrief | null }) => {
       setOutlineBusy(true);
+      setOutlineBusyMessage("Generating your outline. This can take up to a minute.");
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 90_000);
       try {
         const raw = opts?.rawIdea;
         const refined = opts?.refinedIdeaOverride;
@@ -661,6 +665,7 @@ export function IdeaChat({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
+          signal: controller.signal,
         });
         if (!res.ok) {
           const data = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -669,9 +674,17 @@ export function IdeaChat({
         router.push(`/projects/${bookId}/outline`);
         router.refresh();
       } catch (e) {
-        toast.error(e instanceof Error ? e.message : "Could not start outline.");
+        const message =
+          e instanceof DOMException && e.name === "AbortError"
+            ? "Outline generation timed out. Try again, or use Generate outline from the outline step."
+            : e instanceof Error
+              ? e.message
+              : "Could not start outline.";
+        toast.error(message);
       } finally {
+        window.clearTimeout(timeoutId);
         setOutlineBusy(false);
+        setOutlineBusyMessage("");
       }
     },
     [bookId, router, messages],
@@ -1607,17 +1620,25 @@ export function IdeaChat({
               </Button>
               <Button
                 type="button"
-                className="bg-gold text-editorial-bg hover:bg-gold/90"
+                className="gap-2 bg-gold text-editorial-bg hover:bg-gold/90"
                 disabled={outlineBusy || !skipText.trim()}
                 onClick={() => void onSkipSubmit()}
               >
                 {outlineBusy ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                    Generating outline...
+                  </>
                 ) : (
                   "Continue to outline"
                 )}
               </Button>
             </div>
+            {outlineBusyMessage ? (
+              <p className="mt-3 text-center text-xs text-editorial-muted" role="status">
+                {outlineBusyMessage}
+              </p>
+            ) : null}
             <p className="mt-3 text-center text-xs text-editorial-muted">
               Prefer the guided chat?{" "}
               <button
