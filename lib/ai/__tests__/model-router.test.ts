@@ -32,6 +32,7 @@ function providerError(status: number, message = `provider ${status}`): Error & 
 describe("generateWithFailover", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    delete process.env.ANTHROPIC_TEXT_MODEL;
   });
 
   it("returns the primary OpenAI result when the primary succeeds", async () => {
@@ -65,9 +66,12 @@ describe("generateWithFailover", () => {
   it("falls back to Anthropic when the OpenAI primary returns a 5xx", async () => {
     openAICreateMock.mockRejectedValue(providerError(503));
     anthropicCreateMock.mockResolvedValue({
-      model: "claude-3-5-sonnet-20241022",
+      model: "claude-sonnet-5-5",
       usage: { input_tokens: 10, output_tokens: 5 },
-      content: [{ type: "text", text: "fallback text" }],
+      content: [
+        { type: "thinking", thinking: "", signature: "sig" },
+        { type: "text", text: "fallback text" },
+      ],
     });
 
     const router = await import("@/lib/ai/model-router");
@@ -84,9 +88,29 @@ describe("generateWithFailover", () => {
     expect(result).toMatchObject({
       text: "fallback text",
       provider_used: "anthropic",
+      model_used: "claude-sonnet-5-5",
       fell_back: true,
     });
     expect(anthropicCreateMock).toHaveBeenCalledTimes(1);
+    const anthropicPayload = anthropicCreateMock.mock.calls[0]?.[0] as {
+      model?: string;
+      temperature?: number;
+      top_p?: number;
+      top_k?: number;
+      thinking?: { type: string };
+      output_config?: { effort: string };
+      max_tokens?: number;
+    };
+    expect(anthropicPayload).toMatchObject({
+      model: "claude-sonnet-5-5",
+      thinking: { type: "between_tools" },
+      output_config: { effort: "high" },
+      stream: false,
+      max_tokens: Math.ceil(16_384 * 1.3),
+    });
+    expect(anthropicPayload).not.toHaveProperty("temperature");
+    expect(anthropicPayload).not.toHaveProperty("top_p");
+    expect(anthropicPayload).not.toHaveProperty("top_k");
     expect(captureSpy).toHaveBeenCalledWith(
       "AI provider fallback",
       expect.objectContaining({

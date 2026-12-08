@@ -7,7 +7,11 @@ import {
 } from "@anthropic-ai/sdk";
 import { formatStreamPart } from "ai";
 
-import { getAnthropicClient } from "@/lib/anthropic/client";
+import {
+  anthropicMessagesCreateNonStreaming,
+  anthropicMessagesCreateStreaming,
+} from "@/lib/anthropic/message-attempts";
+import { anthropicTextModelsToTry, DEFAULT_ANTHROPIC_TEXT_MODEL } from "@/lib/anthropic/text-model";
 import { AI_FAILOVER_ENABLED } from "@/lib/env";
 import { getOpenAI, isOpenAIConfigError } from "@/lib/openai/client";
 
@@ -38,7 +42,8 @@ export type GenerateWithFailoverArgs = {
 };
 
 export const OPENAI_EQUIVALENT_MODEL = "gpt-4o";
-export const ANTHROPIC_EQUIVALENT_MODEL = "claude-3-5-sonnet-20241022";
+/** Live Anthropic model used when this router fails over from OpenAI. */
+export const ANTHROPIC_EQUIVALENT_MODEL = DEFAULT_ANTHROPIC_TEXT_MODEL;
 
 const encoder = new TextEncoder();
 
@@ -211,17 +216,18 @@ async function generateNonStreaming(
     };
   }
 
-  const message = await getAnthropicClient().messages.create({
-    model: ANTHROPIC_EQUIVALENT_MODEL,
-    max_tokens: maxTokens,
-    temperature,
-    system: args.system,
-    messages: [{ role: "user", content: args.prompt }],
-  });
+  const { message, modelUsed } = await anthropicMessagesCreateNonStreaming(
+    {
+      systemPrompt: args.system,
+      max_tokens: maxTokens,
+      messages: [{ role: "user", content: args.prompt }],
+    },
+    anthropicTextModelsToTry(),
+  );
   const text = extractAnthropicText(message);
   return {
     text,
-    model_used: message.model || ANTHROPIC_EQUIVALENT_MODEL,
+    model_used: message.model || modelUsed,
     provider_used: "anthropic",
     input_tokens: message.usage?.input_tokens ?? estimateTokens(`${args.system}\n${args.prompt}`),
     output_tokens: message.usage?.output_tokens ?? estimateTokens(text),
@@ -270,13 +276,14 @@ async function streamProvider(
     };
   }
 
-  const stream = getAnthropicClient().messages.stream({
-    model: ANTHROPIC_EQUIVALENT_MODEL,
-    max_tokens: maxTokens,
-    temperature,
-    system: args.system,
-    messages: [{ role: "user", content: args.prompt }],
-  });
+  const { stream, modelUsed } = await anthropicMessagesCreateStreaming(
+    {
+      systemPrompt: args.system,
+      max_tokens: maxTokens,
+      messages: [{ role: "user", content: args.prompt }],
+    },
+    anthropicTextModelsToTry(),
+  );
   for await (const event of stream) {
     const token = extractAnthropicStreamDelta(event);
     if (!token) continue;
@@ -285,7 +292,7 @@ async function streamProvider(
   }
   return {
     text: text.trim(),
-    model: ANTHROPIC_EQUIVALENT_MODEL,
+    model: modelUsed,
     inputTokens: estimateTokens(`${args.system}\n${args.prompt}`),
     outputTokens: estimateTokens(text),
   };

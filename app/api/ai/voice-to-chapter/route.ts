@@ -325,7 +325,6 @@ export async function POST(request: Request) {
         {
           systemPrompt,
           max_tokens: 16_000,
-          temperature: 0.7,
           messages: [{ role: "user", content: userMessage }],
         },
         models,
