@@ -1,8 +1,16 @@
 import { APIError } from "@anthropic-ai/sdk";
 import { MessageStream } from "@anthropic-ai/sdk/lib/MessageStream";
-import type { Message, MessageParam } from "@anthropic-ai/sdk/resources/messages";
+import type { Message } from "@anthropic-ai/sdk/resources/messages";
 
 import { getAnthropicClient } from "@/lib/anthropic/client";
+import {
+  buildAnthropicMessageParams,
+  type AnthropicMessagesArgs,
+} from "@/lib/anthropic/message-params";
+import {
+  isRetiredAnthropicTextModel,
+  logRetiredAnthropicModel,
+} from "@/lib/anthropic/text-model";
 
 type RetryDecision = "stop" | "try_plain_system" | "next_model";
 
@@ -27,7 +35,7 @@ function classifyAnthropicCreateError(
   if (status === 401 || status === 403 || status === 429) {
     return "stop";
   }
-  if (status === 404) {
+  if (status === 404 || err.type === "not_found_error") {
     return "next_model";
   }
   if (status === 400) {
@@ -49,48 +57,48 @@ function classifyAnthropicCreateError(
   if (status >= 500) {
     return "stop";
   }
-  // Remaining status codes (e.g. 408) — not eligible for model or cache heuristics.
   return "stop";
 }
 
-export type AnthropicMessagesArgs = {
-  systemPrompt: string;
-  max_tokens: number;
-  temperature: number;
-  messages: MessageParam[];
-};
+function isRetiredModelFailure(err: unknown): boolean {
+  return (
+    err instanceof APIError &&
+    (err.status === 404 || err.type === "not_found_error")
+  );
+}
 
-export async function anthropicMessagesCreateNonStreaming(
-  args: AnthropicMessagesArgs,
+async function createWithModelFallback<T>(
   models: string[],
-): Promise<{ message: Message; modelUsed: string }> {
+  send: (
+    model: string,
+    cacheSystem: boolean,
+  ) => Promise<T>,
+): Promise<{ value: T; modelUsed: string }> {
   let lastErr: unknown;
+  let tried = false;
 
   for (const model of models) {
+    if (isRetiredAnthropicTextModel(model)) {
+      logRetiredAnthropicModel(
+        model,
+        "is retired and was not called. Trying the next live model.",
+      );
+      continue;
+    }
+    tried = true;
     for (const mode of ["cached", "plain"] as const) {
       const usedCache = mode === "cached";
-      const system = usedCache
-        ? [
-            {
-              type: "text" as const,
-              text: args.systemPrompt,
-              cache_control: { type: "ephemeral" as const },
-            },
-          ]
-        : args.systemPrompt;
-
       try {
-        const message = await getAnthropicClient().messages.create({
-          model,
-          max_tokens: args.max_tokens,
-          temperature: args.temperature,
-          system,
-          messages: args.messages,
-          stream: false,
-        });
-        return { message, modelUsed: model };
+        const value = await send(model, usedCache);
+        return { value, modelUsed: model };
       } catch (err) {
         lastErr = err;
+        if (isRetiredModelFailure(err)) {
+          logRetiredAnthropicModel(
+            model,
+            "is retired or unavailable (HTTP 404 not_found_error). Trying the next live model.",
+          );
+        }
         const decision = classifyAnthropicCreateError(err, usedCache);
         if (decision === "stop") {
           throw err;
@@ -105,54 +113,47 @@ export async function anthropicMessagesCreateNonStreaming(
     }
   }
 
+  if (!tried) {
+    throw new Error(
+      "No live Anthropic text model was available. Set ANTHROPIC_TEXT_MODEL to a current model such as claude-sonnet-5-5.",
+    );
+  }
   throw lastErr;
+}
+
+export async function anthropicMessagesCreateNonStreaming(
+  args: AnthropicMessagesArgs,
+  models: string[],
+): Promise<{ message: Message; modelUsed: string }> {
+  const { value, modelUsed } = await createWithModelFallback(models, (model, cacheSystem) =>
+    getAnthropicClient().messages.create({
+      ...buildAnthropicMessageParams(model, args, { cacheSystem }),
+      stream: false,
+    }),
+  );
+  return { message: value, modelUsed };
 }
 
 export async function anthropicMessagesCreateStreaming(
   args: AnthropicMessagesArgs,
   models: string[],
 ): Promise<{ stream: MessageStream; modelUsed: string }> {
-  let lastErr: unknown;
-
-  for (const model of models) {
-    for (const mode of ["cached", "plain"] as const) {
-      const usedCache = mode === "cached";
-      const system = usedCache
-        ? [
-            {
-              type: "text" as const,
-              text: args.systemPrompt,
-              cache_control: { type: "ephemeral" as const },
-            },
-          ]
-        : args.systemPrompt;
-
-      try {
-        const stream = getAnthropicClient().messages.stream({
-          model,
-          max_tokens: args.max_tokens,
-          temperature: args.temperature,
-          system,
-          messages: args.messages,
-        });
-        return { stream, modelUsed: model };
-      } catch (err) {
-        lastErr = err;
-        const decision = classifyAnthropicCreateError(err, usedCache);
-        if (decision === "stop") {
-          throw err;
-        }
-        if (decision === "try_plain_system" && usedCache) {
-          continue;
-        }
-        if (decision === "next_model") {
-          break;
-        }
-      }
+  const { value, modelUsed } = await createWithModelFallback(models, async (model, cacheSystem) => {
+    const stream = getAnthropicClient().messages.stream(
+      buildAnthropicMessageParams(model, args, { cacheSystem }),
+    );
+    // `stream()` returns before the HTTP response. Wait until the connection
+    // succeeds so a retired model (HTTP 404) falls through before any tokens
+    // are forwarded to the client.
+    try {
+      await stream.withResponse();
+    } catch (err) {
+      stream.abort();
+      throw err;
     }
-  }
-
-  throw lastErr;
+    return stream;
+  });
+  return { stream: value, modelUsed };
 }
 
 /**
@@ -173,3 +174,5 @@ export async function getChapterTextForPersistence(
     return "";
   }
 }
+
+export type { AnthropicMessagesArgs };

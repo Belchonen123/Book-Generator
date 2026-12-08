@@ -255,7 +255,6 @@ export async function POST(request: Request) {
         {
           systemPrompt: ANALYZE_BEATS_SYSTEM_PROMPT,
           max_tokens: 4000,
-          temperature: 0.2,
           messages: [{ role: "user", content: userMessage }],
         },
         models,

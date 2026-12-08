@@ -269,7 +269,6 @@ ${sanitizeText(chapterText)}`;
         {
           systemPrompt: CHECK_CONSISTENCY_SYSTEM_PROMPT,
           max_tokens: 3000,
-          temperature: 0.2,
           messages: [{ role: "user", content: userBlock }],
         },
         models,
